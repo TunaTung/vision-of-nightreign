@@ -136,17 +136,29 @@ DWORD WINAPI MainLoop(LPVOID)
     return 0;
 }
 
+static bool IsRundll32Host()
+{
+    wchar_t exePath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    const wchar_t* base = wcsrchr(exePath, L'\\');
+    base = base ? (base + 1) : exePath;
+    return _wcsicmp(base, L"rundll32.exe") == 0;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
 {
     switch (ul_reason_for_call)
     {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hModule);
-        CreateThread(nullptr, 0, MainLoop, nullptr, 0, nullptr);
+        if (!IsRundll32Host()) {
+            CreateThread(nullptr, 0, MainLoop, nullptr, 0, nullptr);
+        }
         break;
 
     case DLL_PROCESS_DETACH:
-        if (lpReserved == nullptr) {
+        if (lpReserved == nullptr && !IsRundll32Host()) {
             Overlay::Shutdown();
             GameHandler::Shutdown();
         }

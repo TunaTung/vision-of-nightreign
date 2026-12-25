@@ -6,14 +6,18 @@
 #include <imgui_impl_win32.h>
 #include <imgui_impl_dx12.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -140,7 +144,7 @@ static DXGI_FORMAT NormalizeRTVFormat(DXGI_FORMAT fmt)
 static std::mutex                   g_RenderMutex;
 static std::mutex                   g_StatusMutex;
 
-static ID3D12CommandQueue*          g_LastCommandQueue = nullptr;
+static std::atomic<ID3D12CommandQueue*> g_LastCommandQueue{ nullptr };
 static ID3D12CommandQueue*          g_CommandQueue = nullptr;
 static IDXGISwapChain*              g_RawSwapChain = nullptr;
 static IDXGISwapChain3*             g_SwapChain = nullptr;
@@ -290,7 +294,8 @@ static bool CreateBackBuffersAndRTVs()
 
 static bool InitOverlayForSwapChain(IDXGISwapChain* swapChain)
 {
-    if (!swapChain || !g_LastCommandQueue) return false;
+    ID3D12CommandQueue* candidateQueue = g_LastCommandQueue.load(std::memory_order_acquire);
+    if (!swapChain || !candidateQueue) return false;
 
     ULONGLONG nowTick = GetTickCount64();
     if (g_LastInitFailTick != 0 && (nowTick - g_LastInitFailTick) < 3000) {
@@ -298,7 +303,7 @@ static bool InitOverlayForSwapChain(IDXGISwapChain* swapChain)
     }
 
     ID3D12Device* queueDevice = nullptr;
-    if (FAILED(g_LastCommandQueue->GetDevice(IID_PPV_ARGS(&queueDevice))) || !queueDevice) {
+    if (FAILED(candidateQueue->GetDevice(IID_PPV_ARGS(&queueDevice))) || !queueDevice) {
         g_LastInitFailTick = nowTick;
         return false;
     }
@@ -346,7 +351,7 @@ static bool InitOverlayForSwapChain(IDXGISwapChain* swapChain)
     g_RawSwapChain = swapChain;
     g_SwapChain = sc3;
     g_Device = scDevice;
-    g_CommandQueue = g_LastCommandQueue;
+    g_CommandQueue = candidateQueue;
     g_FrameCount = std::min<UINT>(desc.BufferCount, 8);
     g_GameHwnd = desc.OutputWindow;
 
@@ -493,7 +498,7 @@ static void PollMenuHotkey()
 void __stdcall hkExecute(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists)
 {
     if (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        g_LastCommandQueue = queue;
+        g_LastCommandQueue.store(queue, std::memory_order_release);
     }
     if (oExecute) {
         oExecute(queue, numLists, lists);
@@ -561,7 +566,7 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* swapChain, UINT sync, UINT flags)
             CleanupD3DResources();
         }
 
-        if (!g_ImGuiInitialized && wantDraw && g_LastCommandQueue) {
+        if (!g_ImGuiInitialized && wantDraw && g_LastCommandQueue.load(std::memory_order_acquire)) {
             InitOverlayForSwapChain(swapChain);
         }
 
@@ -643,111 +648,358 @@ HRESULT __stdcall hkPresent(IDXGISwapChain* swapChain, UINT sync, UINT flags)
     return hr;
 }
 
-bool Overlay::Initialize()
+struct VTableTarget {
+    std::string module;
+    uintptr_t   rva = 0;
+};
+
+struct VTableProbeResult {
+    VTableTarget execute;
+    VTableTarget present;
+    VTableTarget resizeBuffers;
+    VTableTarget resizeBuffers1;
+    bool ok() const
+    {
+        return !execute.module.empty() && execute.rva != 0 &&
+               !present.module.empty() && present.rva != 0 &&
+               !resizeBuffers.module.empty() && resizeBuffers.rva != 0;
+    }
+};
+
+static bool DescribeCodeAddress(void* addr, VTableTarget& out)
 {
-    LoadSettings();
-
-    std::ofstream logFile(GetLogPath(), std::ios::trunc);
-    logFile.close();
-    Log("--- Overlay Hook Starting (Safe Lazy 10-bit/HDR DX12 Hook) ---");
-
-    if (MH_Initialize() != MH_OK) {
-        Log("MH_Initialize failed");
+    if (!addr) return false;
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(addr),
+            &mod) || !mod)
+    {
         return false;
     }
+    char path[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(mod, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    out.module = std::filesystem::path(path).filename().string();
+    out.rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+    return out.rva != 0;
+}
 
-    WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0L, 0L, GetModuleHandle(nullptr), nullptr, nullptr, nullptr, nullptr, "DX12DummyWindow", nullptr };
+static bool TrimQuotesInPlace(std::wstring& s)
+{
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
+        s = s.substr(1, s.size() - 2);
+    }
+    return !s.empty();
+}
+
+static bool RunVTableProbeToFile(const std::filesystem::path& outPath)
+{
+    WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0L, 0L, GetModuleHandle(nullptr), nullptr, nullptr, nullptr, nullptr, "VoNProbeWin", nullptr };
     RegisterClassExA(&wc);
-    HWND dummyHwnd = CreateWindowA("DX12DummyWindow", "", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND dummyHwnd = CreateWindowA("VoNProbeWin", "", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
     if (!dummyHwnd) {
-        UnregisterClassA("DX12DummyWindow", wc.hInstance);
+        UnregisterClassA("VoNProbeWin", wc.hInstance);
         return false;
     }
 
     IDXGIFactory4* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
-        DestroyWindow(dummyHwnd);
-        UnregisterClassA("DX12DummyWindow", wc.hInstance);
-        return false;
-    }
-
     IDXGIAdapter1* adapter = nullptr;
-    if (FAILED(factory->EnumAdapters1(0, &adapter)) || !adapter) {
-        factory->Release();
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    IDXGISwapChain1* swapChain1 = nullptr;
+    IDXGISwapChain3* swapChain3 = nullptr;
+    VTableProbeResult result{};
+
+    auto cleanup = [&]() {
+        SafeRelease(swapChain3);
+        SafeRelease(swapChain1);
+        SafeRelease(queue);
+        SafeRelease(device);
+        SafeRelease(adapter);
+        SafeRelease(factory);
         DestroyWindow(dummyHwnd);
-        UnregisterClassA("DX12DummyWindow", wc.hInstance);
+        UnregisterClassA("VoNProbeWin", wc.hInstance);
+    };
+
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+        cleanup();
         return false;
     }
 
-    ID3D12Device* device = nullptr;
+    // Prefer WARP so we never spin up the dGPU or touch vendor NGX/DRS stacks in the probe child.
+    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) || !adapter) {
+        if (FAILED(factory->EnumAdapters1(0, &adapter)) || !adapter) {
+            cleanup();
+            return false;
+        }
+    }
+
     if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) || !device) {
-        adapter->Release();
-        factory->Release();
-        DestroyWindow(dummyHwnd);
-        UnregisterClassA("DX12DummyWindow", wc.hInstance);
+        cleanup();
         return false;
     }
 
     D3D12_COMMAND_QUEUE_DESC qdesc{};
     qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ID3D12CommandQueue* queue = nullptr;
     if (FAILED(device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue))) || !queue) {
-        device->Release();
-        adapter->Release();
-        factory->Release();
-        DestroyWindow(dummyHwnd);
-        UnregisterClassA("DX12DummyWindow", wc.hInstance);
+        cleanup();
         return false;
     }
 
     DXGI_SWAP_CHAIN_DESC1 scdesc{};
+    scdesc.Width = 64;
+    scdesc.Height = 64;
     scdesc.BufferCount = 2;
     scdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     scdesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scdesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scdesc.SampleDesc.Count = 1;
 
-    IDXGISwapChain1* swapChain1 = nullptr;
     if (FAILED(factory->CreateSwapChainForHwnd(queue, dummyHwnd, &scdesc, nullptr, nullptr, &swapChain1)) || !swapChain1) {
-        queue->Release();
-        device->Release();
-        adapter->Release();
-        factory->Release();
-        DestroyWindow(dummyHwnd);
-        UnregisterClassA("DX12DummyWindow", wc.hInstance);
+        cleanup();
         return false;
     }
 
-    IDXGISwapChain3* swapChain3 = nullptr;
     void** vtableQueue = *reinterpret_cast<void***>(queue);
     void** vtableSwap = *reinterpret_cast<void***>(swapChain1);
+    DescribeCodeAddress(vtableQueue[10], result.execute);
+    DescribeCodeAddress(vtableSwap[8], result.present);
+    DescribeCodeAddress(vtableSwap[13], result.resizeBuffers);
 
-    if (MH_CreateHook(vtableQueue[10], hkExecute, reinterpret_cast<void**>(&oExecute)) == MH_OK) {
-        MH_EnableHook(vtableQueue[10]);
-    }
-    if (MH_CreateHook(vtableSwap[8], hkPresent, reinterpret_cast<void**>(&oPresent)) == MH_OK) {
-        MH_EnableHook(vtableSwap[8]);
-    }
-    if (MH_CreateHook(vtableSwap[13], hkResizeBuffers, reinterpret_cast<void**>(&oResizeBuffers)) == MH_OK) {
-        MH_EnableHook(vtableSwap[13]);
-    }
     if (SUCCEEDED(swapChain1->QueryInterface(IID_PPV_ARGS(&swapChain3))) && swapChain3) {
         void** vtableSwap3 = *reinterpret_cast<void***>(swapChain3);
-        if (MH_CreateHook(vtableSwap3[39], hkResizeBuffers1, reinterpret_cast<void**>(&oResizeBuffers1)) == MH_OK) {
-            MH_EnableHook(vtableSwap3[39]);
-        }
-        swapChain3->Release();
+        DescribeCodeAddress(vtableSwap3[39], result.resizeBuffers1);
     }
 
-    swapChain1->Release();
-    queue->Release();
-    device->Release();
-    adapter->Release();
-    factory->Release();
-    DestroyWindow(dummyHwnd);
-    UnregisterClassA("DX12DummyWindow", wc.hInstance);
+    cleanup();
+    if (!result.ok()) return false;
 
-    Log("DX12 hooks installed (Execute, Present, ResizeBuffers, ResizeBuffers1).");
+    std::ofstream out(outPath, std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << "Execute=" << result.execute.module << "," << std::hex << result.execute.rva << "\n";
+    out << "Present=" << result.present.module << "," << std::hex << result.present.rva << "\n";
+    out << "ResizeBuffers=" << result.resizeBuffers.module << "," << std::hex << result.resizeBuffers.rva << "\n";
+    if (!result.resizeBuffers1.module.empty() && result.resizeBuffers1.rva != 0) {
+        out << "ResizeBuffers1=" << result.resizeBuffers1.module << "," << std::hex << result.resizeBuffers1.rva << "\n";
+    }
+    return true;
+}
+
+static bool ParseProbeFile(const std::filesystem::path& path, VTableProbeResult& out)
+{
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t eq = line.find('=');
+        size_t comma = line.find(',');
+        if (eq == std::string::npos || comma == std::string::npos || comma <= eq + 1) continue;
+        std::string key = line.substr(0, eq);
+        std::string mod = line.substr(eq + 1, comma - eq - 1);
+        std::string rvaStr = line.substr(comma + 1);
+        uintptr_t rva = 0;
+        std::istringstream iss(rvaStr);
+        iss >> std::hex >> rva;
+        if (mod.empty() || rva == 0) continue;
+
+        if (key == "Execute") out.execute = { mod, rva };
+        else if (key == "Present") out.present = { mod, rva };
+        else if (key == "ResizeBuffers") out.resizeBuffers = { mod, rva };
+        else if (key == "ResizeBuffers1") out.resizeBuffers1 = { mod, rva };
+    }
+    return out.ok();
+}
+
+static bool ProbeVTablesOutOfProcess(VTableProbeResult& out)
+{
+    HMODULE selfMod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&ProbeVTablesOutOfProcess),
+            &selfMod) || !selfMod)
+    {
+        Log("GetModuleHandleExW(self) failed: err=%lu", GetLastError());
+        return false;
+    }
+
+    wchar_t dllPathW[MAX_PATH] = {};
+    DWORD dllLen = GetModuleFileNameW(selfMod, dllPathW, MAX_PATH);
+    if (dllLen == 0 || dllLen >= MAX_PATH) {
+        Log("GetModuleFileNameW(self) failed: err=%lu", GetLastError());
+        return false;
+    }
+
+    std::filesystem::path dllPath(dllPathW);
+    std::filesystem::path dllDir = dllPath.parent_path();
+    std::wstring dllName = dllPath.filename().wstring();
+
+    wchar_t sysDir[MAX_PATH] = {};
+    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) {
+        Log("GetSystemDirectoryW failed: err=%lu", GetLastError());
+        return false;
+    }
+    std::filesystem::path rundllPath = std::filesystem::path(sysDir) / L"rundll32.exe";
+
+    wchar_t tempDir[MAX_PATH] = {};
+    std::filesystem::path probeFile;
+    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+        probeFile = std::filesystem::path(tempDir) / (L"von_vtable_probe_" + std::to_wstring(GetCurrentProcessId()) + L".txt");
+    } else {
+        probeFile = dllDir / (L"von_vtable_probe_" + std::to_wstring(GetCurrentProcessId()) + L".txt");
+    }
+
+    DeleteFileW(probeFile.c_str());
+
+    // Invoke rundll32 with cwd=dllDir so the DLL arg has no spaces, and CREATE_NO_WINDOW prevents console flashes.
+    std::wstring cmd = L"\"" + rundllPath.wstring() + L"\" " + dllName + L",ProbeVTablesW \"" + probeFile.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+
+    if (!CreateProcessW(
+            rundllPath.c_str(),
+            cmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            dllDir.c_str(),
+            &si,
+            &pi))
+    {
+        Log("CreateProcessW(rundll32) failed: err=%lu", GetLastError());
+        return false;
+    }
+
+    DWORD waitRes = WaitForSingleObject(pi.hProcess, 10000);
+    if (waitRes != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        DeleteFileW(probeFile.c_str());
+        Log("VTable probe child timed out (wait=%lu)", waitRes);
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    bool ok = ParseProbeFile(probeFile, out);
+    DeleteFileW(probeFile.c_str());
+    if (!ok) {
+        Log("Failed to parse VTable probe output");
+    }
+    return ok;
+}
+
+static void* ResolveTargetInCurrentProcess(const VTableTarget& t)
+{
+    if (t.module.empty() || t.rva == 0) return nullptr;
+    HMODULE mod = GetModuleHandleA(t.module.c_str());
+    if (!mod) return nullptr;
+    void* addr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mod) + t.rva);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0) return nullptr;
+    if (mbi.State != MEM_COMMIT) return nullptr;
+    DWORD prot = mbi.Protect & 0xFF;
+    if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) {
+        return nullptr;
+    }
+    return addr;
+}
+
+extern "C" __declspec(dllexport) void CALLBACK ProbeVTablesW(HWND, HINSTANCE, LPWSTR lpszCmdLine, int)
+{
+    if (!lpszCmdLine) return;
+    std::wstring arg(lpszCmdLine);
+    if (!TrimQuotesInPlace(arg)) return;
+    RunVTableProbeToFile(std::filesystem::path(arg));
+}
+
+bool Overlay::Initialize()
+{
+    LoadSettings();
+
+    std::ofstream logFile(GetLogPath(), std::ios::trunc);
+    logFile.close();
+    Log("--- Overlay Hook Starting (Safe Out-Of-Process VTable Probe + Lazy 10-bit/HDR DX12 Hook) ---");
+
+    if (MH_Initialize() != MH_OK) {
+        Log("MH_Initialize failed");
+        return false;
+    }
+
+    // Probe real Microsoft DX12/DXGI vtable RVAs in an isolated rundll32 child process so we NEVER call
+    // CreateDXGIFactory/D3D12CreateDevice/CreateSwapChain inside the game process (which poisons ERSS/Streamline).
+    VTableProbeResult probe{};
+    if (!ProbeVTablesOutOfProcess(probe)) {
+        Log("Out-of-process VTable probe failed; aborting hooks to keep ERSS/DLSS clean.");
+        return false;
+    }
+
+    Log("Probe RVAs: Execute=%s+0x%llX Present=%s+0x%llX ResizeBuffers=%s+0x%llX ResizeBuffers1=%s+0x%llX",
+        probe.execute.module.c_str(), static_cast<unsigned long long>(probe.execute.rva),
+        probe.present.module.c_str(), static_cast<unsigned long long>(probe.present.rva),
+        probe.resizeBuffers.module.c_str(), static_cast<unsigned long long>(probe.resizeBuffers.rva),
+        probe.resizeBuffers1.module.c_str(), static_cast<unsigned long long>(probe.resizeBuffers1.rva));
+
+    // Wait for the game to load the target runtime modules (e.g., dxgi.dll & D3D12Core.dll).
+    void* pExecute = nullptr;
+    void* pPresent = nullptr;
+    void* pResize = nullptr;
+    void* pResize1 = nullptr;
+    for (int i = 0; i < 300; i++) {
+        pExecute = ResolveTargetInCurrentProcess(probe.execute);
+        pPresent = ResolveTargetInCurrentProcess(probe.present);
+        pResize = ResolveTargetInCurrentProcess(probe.resizeBuffers);
+        if (!probe.resizeBuffers1.module.empty()) {
+            pResize1 = ResolveTargetInCurrentProcess(probe.resizeBuffers1);
+        }
+        if (pExecute && pPresent && pResize) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    if (!pExecute || !pPresent || !pResize) {
+        Log("Timed out waiting for runtime modules to load (exec=%p present=%p resize=%p).", pExecute, pPresent, pResize);
+        return false;
+    }
+
+    bool ok = true;
+    if (MH_CreateHook(pExecute, hkExecute, reinterpret_cast<void**>(&oExecute)) == MH_OK) {
+        MH_EnableHook(pExecute);
+    } else {
+        Log("MH_CreateHook(Execute) failed at %p", pExecute);
+        ok = false;
+    }
+    if (MH_CreateHook(pPresent, hkPresent, reinterpret_cast<void**>(&oPresent)) == MH_OK) {
+        MH_EnableHook(pPresent);
+    } else {
+        Log("MH_CreateHook(Present) failed at %p", pPresent);
+        ok = false;
+    }
+    if (MH_CreateHook(pResize, hkResizeBuffers, reinterpret_cast<void**>(&oResizeBuffers)) == MH_OK) {
+        MH_EnableHook(pResize);
+    } else {
+        Log("MH_CreateHook(ResizeBuffers) failed at %p", pResize);
+        ok = false;
+    }
+    if (pResize1 && MH_CreateHook(pResize1, hkResizeBuffers1, reinterpret_cast<void**>(&oResizeBuffers1)) == MH_OK) {
+        MH_EnableHook(pResize1);
+    }
+
+    if (!ok) {
+        Log("One or more DX12/DXGI hooks failed.");
+        return false;
+    }
+
+    Log("DX12 hooks installed on raw runtime (exec=%p present=%p resize=%p resize1=%p).",
+        pExecute, pPresent, pResize, pResize1);
     return true;
 }
 
