@@ -854,7 +854,8 @@ static bool ProbeVTablesOutOfProcess(VTableProbeResult& out)
     DeleteFileW(probeFile.c_str());
 
     // Invoke rundll32 with cwd=dllDir so the DLL arg has no spaces, and CREATE_NO_WINDOW prevents console flashes.
-    std::wstring cmd = L"\"" + rundllPath.wstring() + L"\" " + dllName + L",ProbeVTablesW \"" + probeFile.wstring() + L"\"";
+    // Pass ProbeVTables (without trailing W) so rundll32 resolves ProbeVTablesW and passes UTF-16 LPWSTR.
+    std::wstring cmd = L"\"" + rundllPath.wstring() + L"\" " + dllName + L",ProbeVTables \"" + probeFile.wstring() + L"\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
