@@ -636,7 +636,7 @@ static void UiThreadMain()
     swc.cbSize = sizeof(swc);
     swc.lpfnWndProc = SettingsWndProc;
     swc.hInstance = hInst;
-    swc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    swc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
     swc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     swc.lpszClassName = L"VoNGdiSettings";
     RegisterClassExW(&swc);
