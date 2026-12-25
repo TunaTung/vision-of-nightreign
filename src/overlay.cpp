@@ -1,28 +1,42 @@
 #include "overlay.h"
-#include <d3d12.h>
-#include <dxgi1_4.h>
-#include <MinHook.h>
-#include <imgui.h>
-#include <imgui_impl_win32.h>
-#include <imgui_impl_dx12.h>
+
+#include <Windows.h>
+#include <objidl.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 
-#pragma comment(lib, "d3d12.lib")
-#pragma comment(lib, "dxgi.lib")
+// gdiplus.h references unqualified min/max in some Windows SDK headers even under NOMINMAX.
+#ifndef max
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#define VON_TEMP_MAX
+#endif
+#ifndef min
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define VON_TEMP_MIN
+#endif
+#include <gdiplus.h>
+#ifdef VON_TEMP_MAX
+#undef max
+#undef VON_TEMP_MAX
+#endif
+#ifdef VON_TEMP_MIN
+#undef min
+#undef VON_TEMP_MIN
+#endif
 
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+#pragma comment(lib, "gdiplus.lib")
 
 namespace nightreign {
 
@@ -66,20 +80,41 @@ static void Log(const char* fmt, ...)
 
     std::ofstream logFile(GetLogPath(), std::ios::app);
     if (logFile.is_open()) {
-        logFile << "[" << std::put_time(&parts, "%H:%M:%S") << "] [DX12 Hook] " << buf << "\n";
+        logFile << "[" << std::put_time(&parts, "%H:%M:%S") << "] [GDI+ Overlay] " << buf << "\n";
     }
 }
 
-static float g_Alpha = 0.55f;
-static bool  g_ShowSettings = false;
-static float g_UIScale = 1.0f;
-static float g_FontScale = 1.0f;
-static float g_PosX = 50.0f;
-static float g_PosY = 50.0f;
-static bool  g_AlwaysShowStagger = false;
+// Thread-safe settings (read/written under g_Mutex or atomic).
+static std::mutex g_Mutex;
+static float g_Alpha = 0.68f;
+static float g_UIScale = 0.72f;
+static float g_FontScale = 0.90f;
+static float g_PosX = 40.0f;
+static float g_PosY = 141.0f;
+static bool  g_AlwaysShowStagger = true;
 static bool  g_AlwaysShowEffects = false;
 static bool  g_ShowNumericalValues = true;
 static int   g_MenuKeyVSC = VK_OEM_3;
+static bool  g_ShowSettings = false;
+static bool  g_SettingsDirty = false;
+static EnemyStatus g_LatestStatus{};
+
+static std::atomic<bool> g_StopRequested{ false };
+static std::thread       g_UiThread;
+static DWORD             g_UiThreadId = 0;
+static HWND              g_OverlayHwnd = nullptr;
+static HWND              g_SettingsHwnd = nullptr;
+static HWND              g_GameHwnd = nullptr;
+static bool              g_OverlayVisible = false;
+static bool              g_LastHadData = false;
+static EnemyStatus       g_LastRendered{};
+static int               g_LastClientW = 0;
+static int               g_LastClientH = 0;
+static int               g_LastScreenX = -99999;
+static int               g_LastScreenY = -99999;
+static int               g_LastBmpW = 0;
+static int               g_LastBmpH = 0;
+static bool              g_LastShowSettings = false;
 
 static void LoadSettings()
 {
@@ -93,1076 +128,713 @@ static void LoadSettings()
         GetPrivateProfileStringA("Settings", key, def, buf, 64, path.c_str());
         try { return std::stof(buf); } catch (...) { return std::stof(def); }
     };
-    g_Alpha = readFloat("Opacity", "0.55");
-    g_UIScale = readFloat("UIScale", "1.0");
-    g_FontScale = readFloat("FontScale", "1.0");
-    g_PosX = readFloat("PosX", "50.0");
-    g_PosY = readFloat("PosY", "50.0");
-    g_AlwaysShowStagger = readInt("AlwaysShowStagger", 0) != 0;
+    std::lock_guard<std::mutex> lock(g_Mutex);
+    g_Alpha = std::clamp(readFloat("Opacity", "0.68"), 0.15f, 1.0f);
+    g_UIScale = std::clamp(readFloat("UIScale", "0.72"), 0.4f, 2.5f);
+    g_FontScale = std::clamp(readFloat("FontScale", "0.90"), 0.5f, 2.0f);
+    g_PosX = readFloat("PosX", "40.0");
+    g_PosY = readFloat("PosY", "141.0");
+    g_AlwaysShowStagger = readInt("AlwaysShowStagger", 1) != 0;
     g_AlwaysShowEffects = readInt("AlwaysShowEffects", 0) != 0;
     g_ShowNumericalValues = readInt("ShowNumericalValues", 1) != 0;
     g_MenuKeyVSC = readInt("MenuKeyCode", VK_OEM_3);
+    g_SettingsDirty = true;
 }
 
 static void SaveSettings()
 {
+    float alpha, uiScale, fontScale, posX, posY;
+    bool alwaysStagger, alwaysEffects, showVals;
+    int menuKey;
+    {
+        std::lock_guard<std::mutex> lock(g_Mutex);
+        alpha = g_Alpha;
+        uiScale = g_UIScale;
+        fontScale = g_FontScale;
+        posX = g_PosX;
+        posY = g_PosY;
+        alwaysStagger = g_AlwaysShowStagger;
+        alwaysEffects = g_AlwaysShowEffects;
+        showVals = g_ShowNumericalValues;
+        menuKey = g_MenuKeyVSC;
+    }
     std::string path = GetConfigPath();
     auto writeStr = [&](const char* key, const std::string& val) {
         WritePrivateProfileStringA("Settings", key, val.c_str(), path.c_str());
     };
-    writeStr("Opacity", std::to_string(g_Alpha));
-    writeStr("UIScale", std::to_string(g_UIScale));
-    writeStr("FontScale", std::to_string(g_FontScale));
-    writeStr("PosX", std::to_string(g_PosX));
-    writeStr("PosY", std::to_string(g_PosY));
-    writeStr("AlwaysShowStagger", std::to_string(g_AlwaysShowStagger ? 1 : 0));
-    writeStr("AlwaysShowEffects", std::to_string(g_AlwaysShowEffects ? 1 : 0));
-    writeStr("ShowNumericalValues", std::to_string(g_ShowNumericalValues ? 1 : 0));
-    writeStr("MenuKeyCode", std::to_string(g_MenuKeyVSC));
+    writeStr("Opacity", std::to_string(alpha));
+    writeStr("UIScale", std::to_string(uiScale));
+    writeStr("FontScale", std::to_string(fontScale));
+    writeStr("PosX", std::to_string(posX));
+    writeStr("PosY", std::to_string(posY));
+    writeStr("AlwaysShowStagger", alwaysStagger ? "1" : "0");
+    writeStr("AlwaysShowEffects", alwaysEffects ? "1" : "0");
+    writeStr("ShowNumericalValues", showVals ? "1" : "0");
+    writeStr("MenuKeyCode", std::to_string(menuKey));
 }
 
-template <typename T>
-static void SafeRelease(T*& ptr)
+struct FindWndCtx {
+    DWORD pid = 0;
+    HWND  best = nullptr;
+    int   bestArea = 0;
+};
+
+static BOOL CALLBACK EnumGameWindowProc(HWND hwnd, LPARAM lParam)
 {
-    if (ptr) {
-        ptr->Release();
-        ptr = nullptr;
+    auto* ctx = reinterpret_cast<FindWndCtx*>(lParam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (hwnd == g_OverlayHwnd || hwnd == g_SettingsHwnd) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) return TRUE;
+
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return TRUE;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w < 640 || h < 360) return TRUE;
+
+    wchar_t title[256] = {};
+    GetWindowTextW(hwnd, title, 256);
+    int area = w * h;
+    if (wcsstr(title, L"NIGHTREIGN") != nullptr) {
+        area += 100000000;
     }
+    if (area > ctx->bestArea) {
+        ctx->bestArea = area;
+        ctx->best = hwnd;
+    }
+    return TRUE;
 }
 
-static DXGI_FORMAT NormalizeRTVFormat(DXGI_FORMAT fmt)
+static HWND FindGameWindow()
 {
-    switch (fmt) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    default:                                return fmt;
-    }
+    FindWndCtx ctx{};
+    ctx.pid = GetCurrentProcessId();
+    EnumWindows(EnumGameWindowProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
 }
 
-static std::mutex                   g_RenderMutex;
-static std::mutex                   g_StatusMutex;
-
-static std::atomic<ID3D12CommandQueue*> g_LastCommandQueue{ nullptr };
-static ID3D12CommandQueue*          g_CommandQueue = nullptr;
-static IDXGISwapChain*              g_RawSwapChain = nullptr;
-static IDXGISwapChain3*             g_SwapChain = nullptr;
-static ID3D12Device*                g_Device = nullptr;
-static ID3D12DescriptorHeap*        g_RTVHeap = nullptr;
-static ID3D12DescriptorHeap*        g_SRVHeap = nullptr;
-static ID3D12CommandAllocator*      g_CommandAllocators[8] = { nullptr };
-static ID3D12GraphicsCommandList*   g_CommandList = nullptr;
-static ID3D12Resource*              g_RenderTargets[8] = { nullptr };
-
-static ID3D12Fence*                 g_Fence = nullptr;
-static HANDLE                       g_FenceEvent = nullptr;
-static UINT64                       g_FenceValue = 0;
-static UINT64                       g_FrameFenceValues[8] = { 0 };
-
-static UINT                         g_FrameCount = 0;
-static DXGI_FORMAT                  g_RTVFormat = DXGI_FORMAT_UNKNOWN;
-static bool                         g_ImGuiInitialized = false;
-static bool                         g_BackBuffersReady = false;
-static ULONGLONG                    g_LastInitFailTick = 0;
-static EnemyStatus                  g_LatestStatus{};
-
-static HWND                         g_GameHwnd = nullptr;
-static WNDPROC                      oWndProc = nullptr;
-
-typedef void(__stdcall* ExecuteFn)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
-typedef HRESULT(__stdcall* PresentFn)(IDXGISwapChain*, UINT, UINT);
-typedef HRESULT(__stdcall* ResizeBuffersFn)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
-typedef HRESULT(__stdcall* ResizeBuffers1Fn)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
-
-static ExecuteFn        oExecute = nullptr;
-static PresentFn        oPresent = nullptr;
-static ResizeBuffersFn  oResizeBuffers = nullptr;
-static ResizeBuffers1Fn oResizeBuffers1 = nullptr;
-
-static void WaitForGpu()
+static void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r)
 {
-    if (!g_CommandQueue || !g_Fence || !g_FenceEvent) return;
-    if (g_Device && g_Device->GetDeviceRemovedReason() != S_OK) return;
-
-    UINT64 signalVal = ++g_FenceValue;
-    if (SUCCEEDED(g_CommandQueue->Signal(g_Fence, signalVal))) {
-        if (g_Fence->GetCompletedValue() < signalVal) {
-            if (SUCCEEDED(g_Fence->SetEventOnCompletion(signalVal, g_FenceEvent))) {
-                WaitForSingleObject(g_FenceEvent, 2000);
-            }
-        }
+    float d = r * 2.0f;
+    if (d > w) d = w;
+    if (d > h) d = h;
+    if (d <= 0.1f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
     }
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
 }
 
-static void ReleaseBackBuffers()
+static void DrawBar(
+    Gdiplus::Graphics& g,
+    float x, float y, float w, float h,
+    float ratio,
+    const Gdiplus::Color& fillColor,
+    const Gdiplus::Color& bgColor,
+    const Gdiplus::Color& borderColor)
 {
-    for (UINT i = 0; i < 8; i++) {
-        SafeRelease(g_RenderTargets[i]);
-        g_FrameFenceValues[i] = 0;
+    ratio = std::clamp(ratio, 0.0f, 1.0f);
+    float radius = std::min(h * 0.35f, 3.0f);
+
+    Gdiplus::GraphicsPath bgPath;
+    AddRoundedRectPath(bgPath, x, y, w, h, radius);
+    Gdiplus::SolidBrush bgBrush(bgColor);
+    g.FillPath(&bgBrush, &bgPath);
+
+    float fw = w * ratio;
+    if (fw > 1.0f) {
+        Gdiplus::GraphicsPath fgPath;
+        AddRoundedRectPath(fgPath, x, y, fw, h, radius);
+        Gdiplus::SolidBrush fgBrush(fillColor);
+        g.FillPath(&fgBrush, &fgPath);
     }
-    g_BackBuffersReady = false;
+
+    Gdiplus::Pen borderPen(borderColor, 1.0f);
+    g.DrawPath(&borderPen, &bgPath);
 }
 
-static void CleanupD3DResources()
+static std::wstring ToWide(const char* s)
 {
-    WaitForGpu();
-    ReleaseBackBuffers();
-
-    if (oWndProc && g_GameHwnd) {
-        WNDPROC current = reinterpret_cast<WNDPROC>(GetWindowLongPtr(g_GameHwnd, GWLP_WNDPROC));
-        if (current) {
-            SetWindowLongPtr(g_GameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(oWndProc));
-        }
-        oWndProc = nullptr;
-        g_GameHwnd = nullptr;
-    }
-
-    if (g_ImGuiInitialized) {
-        ImGui_ImplDX12_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        g_ImGuiInitialized = false;
-    }
-
-    SafeRelease(g_CommandList);
-    for (UINT i = 0; i < 8; i++) {
-        SafeRelease(g_CommandAllocators[i]);
-    }
-    SafeRelease(g_RTVHeap);
-    SafeRelease(g_SRVHeap);
-    SafeRelease(g_Fence);
-    if (g_FenceEvent) {
-        CloseHandle(g_FenceEvent);
-        g_FenceEvent = nullptr;
-    }
-    SafeRelease(g_SwapChain);
-    SafeRelease(g_Device);
-    g_RawSwapChain = nullptr;
-    g_CommandQueue = nullptr;
-    g_FrameCount = 0;
-    g_RTVFormat = DXGI_FORMAT_UNKNOWN;
-    g_FenceValue = 0;
+    if (!s || !*s) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (len <= 1) return L"";
+    std::wstring out(static_cast<size_t>(len - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len - 1);
+    return out;
 }
 
-static bool CreateBackBuffersAndRTVs()
+static bool StatusEqual(const EnemyStatus& a, const EnemyStatus& b)
 {
-    if (!g_SwapChain || !g_Device || !g_RTVHeap) return false;
-
-    DXGI_SWAP_CHAIN_DESC desc{};
-    HRESULT hr = g_SwapChain->GetDesc(&desc);
-    if (FAILED(hr) || desc.BufferCount == 0) {
-        Log("GetDesc failed: hr=0x%08X bufferCount=%u", static_cast<unsigned>(hr), desc.BufferCount);
-        return false;
+    if (a.valid != b.valid || a.hp != b.hp || a.maxHp != b.maxHp) return false;
+    if (static_cast<int>(std::lround(a.stagger)) != static_cast<int>(std::lround(b.stagger))) return false;
+    if (static_cast<int>(std::lround(a.maxStagger)) != static_cast<int>(std::lround(b.maxStagger))) return false;
+    for (int i = 0; i < 7; i++) {
+        if (a.effects[i].current != b.effects[i].current || a.effects[i].max != b.effects[i].max) return false;
     }
-
-    UINT count = std::min<UINT>(desc.BufferCount, 8);
-    if (count > g_FrameCount) {
-        // Recreate full resources when buffer count grows.
-        return false;
-    }
-
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = g_RTVHeap->GetCPUDescriptorHandleForHeapStart();
-    UINT rtvSize = g_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-
-    DXGI_FORMAT detectedFormat = NormalizeRTVFormat(desc.BufferDesc.Format);
-    for (UINT i = 0; i < count; i++) {
-        hr = g_SwapChain->GetBuffer(i, IID_PPV_ARGS(&g_RenderTargets[i]));
-        if (FAILED(hr) || !g_RenderTargets[i]) {
-            Log("GetBuffer(%u) failed: hr=0x%08X", i, static_cast<unsigned>(hr));
-            ReleaseBackBuffers();
-            return false;
-        }
-        if (i == 0) {
-            D3D12_RESOURCE_DESC backDesc = g_RenderTargets[0]->GetDesc();
-            if (backDesc.Format != DXGI_FORMAT_UNKNOWN) {
-                detectedFormat = NormalizeRTVFormat(backDesc.Format);
-            }
-        }
-        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
-        rtvDesc.Format = detectedFormat;
-        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        g_Device->CreateRenderTargetView(g_RenderTargets[i], &rtvDesc, rtvHandle);
-        rtvHandle.ptr += rtvSize;
-    }
-
-    g_FrameCount = count;
-    g_RTVFormat = detectedFormat;
-    g_BackBuffersReady = true;
     return true;
 }
 
-static bool InitOverlayForSwapChain(IDXGISwapChain* swapChain)
+static void RenderOverlayBitmap(
+    HWND hwnd,
+    const EnemyStatus& rawStatus,
+    int clientW, int clientH,
+    int screenX, int screenY,
+    float alpha, float uiScale, float fontScale,
+    bool alwaysStagger, bool alwaysEffects, bool showVals,
+    bool showSettings)
 {
-    ID3D12CommandQueue* candidateQueue = g_LastCommandQueue.load(std::memory_order_acquire);
-    if (!swapChain || !candidateQueue) return false;
-
-    ULONGLONG nowTick = GetTickCount64();
-    if (g_LastInitFailTick != 0 && (nowTick - g_LastInitFailTick) < 3000) {
-        return false;
-    }
-
-    ID3D12Device* queueDevice = nullptr;
-    if (FAILED(candidateQueue->GetDevice(IID_PPV_ARGS(&queueDevice))) || !queueDevice) {
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    IDXGISwapChain3* sc3 = nullptr;
-    HRESULT hr = swapChain->QueryInterface(IID_PPV_ARGS(&sc3));
-    if (FAILED(hr) || !sc3) {
-        queueDevice->Release();
-        g_LastInitFailTick = nowTick;
-        Log("SwapChain QueryInterface(IDXGISwapChain3) failed: hr=0x%08X", static_cast<unsigned>(hr));
-        return false;
-    }
-
-    ID3D12Device* scDevice = nullptr;
-    hr = sc3->GetDevice(IID_PPV_ARGS(&scDevice));
-    if (FAILED(hr) || !scDevice) {
-        sc3->Release();
-        queueDevice->Release();
-        g_LastInitFailTick = nowTick;
-        Log("SwapChain GetDevice failed: hr=0x%08X", static_cast<unsigned>(hr));
-        return false;
-    }
-
-    // Ensure the captured command queue belongs to the same D3D12 device as the swapchain.
-    if (scDevice != queueDevice) {
-        Log("Device mismatch between swapchain (%p) and last command queue (%p); waiting.", scDevice, queueDevice);
-        scDevice->Release();
-        sc3->Release();
-        queueDevice->Release();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-    queueDevice->Release();
-
-    DXGI_SWAP_CHAIN_DESC desc{};
-    hr = sc3->GetDesc(&desc);
-    if (FAILED(hr) || desc.BufferCount == 0) {
-        Log("SwapChain GetDesc failed: hr=0x%08X bufferCount=%u", static_cast<unsigned>(hr), desc.BufferCount);
-        scDevice->Release();
-        sc3->Release();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    g_RawSwapChain = swapChain;
-    g_SwapChain = sc3;
-    g_Device = scDevice;
-    g_CommandQueue = candidateQueue;
-    g_FrameCount = std::min<UINT>(desc.BufferCount, 8);
-    g_GameHwnd = desc.OutputWindow;
-
-    hr = g_Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_Fence));
-    if (FAILED(hr) || !g_Fence) {
-        Log("CreateFence failed: hr=0x%08X", static_cast<unsigned>(hr));
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    g_FenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    if (!g_FenceEvent) {
-        Log("CreateEvent failed: err=%lu", GetLastError());
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
-    srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvDesc.NumDescriptors = 1;
-    srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    hr = g_Device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_SRVHeap));
-    if (FAILED(hr) || !g_SRVHeap) {
-        Log("CreateDescriptorHeap(SRV) failed: hr=0x%08X", static_cast<unsigned>(hr));
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{};
-    rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvDesc.NumDescriptors = g_FrameCount;
-    rtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    hr = g_Device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_RTVHeap));
-    if (FAILED(hr) || !g_RTVHeap) {
-        Log("CreateDescriptorHeap(RTV) failed: hr=0x%08X", static_cast<unsigned>(hr));
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    if (!CreateBackBuffersAndRTVs()) {
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    for (UINT i = 0; i < g_FrameCount; i++) {
-        hr = g_Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_CommandAllocators[i]));
-        if (FAILED(hr) || !g_CommandAllocators[i]) {
-            Log("CreateCommandAllocator(%u) failed: hr=0x%08X", i, static_cast<unsigned>(hr));
-            CleanupD3DResources();
-            g_LastInitFailTick = nowTick;
-            return false;
-        }
-    }
-
-    hr = g_Device->CreateCommandList(
-        0,
-        D3D12_COMMAND_LIST_TYPE_DIRECT,
-        g_CommandAllocators[0],
-        nullptr,
-        IID_PPV_ARGS(&g_CommandList));
-    if (FAILED(hr) || !g_CommandList) {
-        Log("CreateCommandList failed: hr=0x%08X", static_cast<unsigned>(hr));
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-    hr = g_CommandList->Close();
-    if (FAILED(hr)) {
-        Log("CommandList Close failed: hr=0x%08X", static_cast<unsigned>(hr));
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    if (g_GameHwnd) {
-        oWndProc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtr(g_GameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(
-                +[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-                    if (g_ShowSettings) {
-                        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
-                        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
-                            msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_MOUSEWHEEL) {
-                            return true;
-                        }
-                    }
-                    return oWndProc ? CallWindowProc(oWndProc, hwnd, msg, wParam, lParam)
-                                    : DefWindowProc(hwnd, msg, wParam, lParam);
-                })));
-    }
-
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-    io.Fonts->Build();
-
-    if (!ImGui_ImplWin32_Init(g_GameHwnd)) {
-        Log("ImGui_ImplWin32_Init failed");
-        ImGui::DestroyContext();
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    if (!ImGui_ImplDX12_Init(
-            g_Device,
-            static_cast<int>(g_FrameCount),
-            g_RTVFormat,
-            g_SRVHeap,
-            g_SRVHeap->GetCPUDescriptorHandleForHeapStart(),
-            g_SRVHeap->GetGPUDescriptorHandleForHeapStart()))
-    {
-        Log("ImGui_ImplDX12_Init failed (format=%d buffers=%u)", static_cast<int>(g_RTVFormat), g_FrameCount);
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        CleanupD3DResources();
-        g_LastInitFailTick = nowTick;
-        return false;
-    }
-
-    g_ImGuiInitialized = true;
-    g_LastInitFailTick = 0;
-    Log("ImGui Init SUCCESS! format=%d buffers=%u %ux%u hwnd=%p",
-        static_cast<int>(g_RTVFormat), g_FrameCount,
-        desc.BufferDesc.Width, desc.BufferDesc.Height, g_GameHwnd);
-    return true;
-}
-
-static void PollMenuHotkey()
-{
-    static bool wasKeyPressed = false;
-    bool isKeyPressed = (GetAsyncKeyState(g_MenuKeyVSC) & 0x8000) || (GetAsyncKeyState(VK_INSERT) & 0x8000);
-    if (isKeyPressed && !wasKeyPressed) {
-        g_ShowSettings = !g_ShowSettings;
-        if (!g_ShowSettings) SaveSettings();
-    }
-    wasKeyPressed = isKeyPressed;
-}
-
-void __stdcall hkExecute(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists)
-{
-    if (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        g_LastCommandQueue.store(queue, std::memory_order_release);
-    }
-    if (oExecute) {
-        oExecute(queue, numLists, lists);
-    }
-}
-
-HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount, UINT width, UINT height, DXGI_FORMAT newFormat, UINT swapChainFlags)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_RenderMutex);
-        if (swapChain == g_RawSwapChain) {
-            Log("ResizeBuffers(%u, %ux%u, fmt=%d)", bufferCount, width, height, static_cast<int>(newFormat));
-            WaitForGpu();
-            ReleaseBackBuffers();
-        }
-    }
-    return oResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
-}
-
-HRESULT __stdcall hkResizeBuffers1(
-    IDXGISwapChain3* swapChain, UINT bufferCount, UINT width, UINT height,
-    DXGI_FORMAT format, UINT swapChainFlags, const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_RenderMutex);
-        if (static_cast<IDXGISwapChain*>(swapChain) == g_RawSwapChain) {
-            Log("ResizeBuffers1(%u, %ux%u, fmt=%d)", bufferCount, width, height, static_cast<int>(format));
-            WaitForGpu();
-            ReleaseBackBuffers();
-        }
-    }
-    return oResizeBuffers1(swapChain, bufferCount, width, height, format, swapChainFlags, pCreationNodeMask, ppPresentQueue);
-}
-
-HRESULT __stdcall hkPresent(IDXGISwapChain* swapChain, UINT sync, UINT flags)
-{
-    // Guard against DXGI test probes and same-thread re-entrant Present calls (e.g., Streamline/ERSS).
-    static thread_local bool t_InPresent = false;
-    if (t_InPresent || (flags & DXGI_PRESENT_TEST) || !swapChain) {
-        return oPresent(swapChain, sync, flags);
-    }
-    t_InPresent = true;
-
-    EnemyStatus statusCopy{};
-    {
-        std::lock_guard<std::mutex> lock(g_StatusMutex);
-        statusCopy = g_LatestStatus;
-    }
-
-    PollMenuHotkey();
-
-    // Only touch D3D12 when we actually have something to draw (keeps startup & Streamline/Reflex handshake clean).
-    bool wantDraw = statusCopy.valid || g_ShowSettings;
-
-    {
-        std::lock_guard<std::mutex> lock(g_RenderMutex);
-
-        if (g_ImGuiInitialized && g_RawSwapChain != swapChain) {
-            Log("SwapChain changed (%p -> %p); rebuilding overlay resources.", g_RawSwapChain, swapChain);
-            CleanupD3DResources();
-        }
-
-        if (g_ImGuiInitialized && g_Device && g_Device->GetDeviceRemovedReason() != S_OK) {
-            Log("Device removed (0x%08X); tearing down overlay.", static_cast<unsigned>(g_Device->GetDeviceRemovedReason()));
-            CleanupD3DResources();
-        }
-
-        if (!g_ImGuiInitialized && wantDraw && g_LastCommandQueue.load(std::memory_order_acquire)) {
-            InitOverlayForSwapChain(swapChain);
-        }
-
-        if (g_ImGuiInitialized && wantDraw && g_CommandQueue && g_SwapChain && g_Device && g_CommandList) {
-            if (!g_BackBuffersReady) {
-                DXGI_FORMAT prevFmt = g_RTVFormat;
-                if (!CreateBackBuffersAndRTVs()) {
-                    CleanupD3DResources();
-                } else if (prevFmt != g_RTVFormat) {
-                    Log("SwapChain format changed (%d -> %d); re-initializing ImGui DX12.",
-                        static_cast<int>(prevFmt), static_cast<int>(g_RTVFormat));
-                    CleanupD3DResources();
-                    InitOverlayForSwapChain(swapChain);
-                }
-            }
-
-            if (g_ImGuiInitialized && g_BackBuffersReady && g_CommandQueue) {
-                UINT frameIndex = g_SwapChain->GetCurrentBackBufferIndex();
-                if (frameIndex < g_FrameCount && g_RenderTargets[frameIndex] && g_CommandAllocators[frameIndex]) {
-                    if (g_Fence->GetCompletedValue() < g_FrameFenceValues[frameIndex]) {
-                        if (SUCCEEDED(g_Fence->SetEventOnCompletion(g_FrameFenceValues[frameIndex], g_FenceEvent))) {
-                            WaitForSingleObject(g_FenceEvent, 2000);
-                        }
-                    }
-
-                    if (SUCCEEDED(g_CommandAllocators[frameIndex]->Reset()) &&
-                        SUCCEEDED(g_CommandList->Reset(g_CommandAllocators[frameIndex], nullptr)))
-                    {
-                        D3D12_RESOURCE_BARRIER barrier{};
-                        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                        barrier.Transition.pResource = g_RenderTargets[frameIndex];
-                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                        g_CommandList->ResourceBarrier(1, &barrier);
-
-                        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = g_RTVHeap->GetCPUDescriptorHandleForHeapStart();
-                        rtvHandle.ptr += static_cast<SIZE_T>(frameIndex) * g_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-                        g_CommandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
-
-                        ID3D12DescriptorHeap* heaps[] = { g_SRVHeap };
-                        g_CommandList->SetDescriptorHeaps(1, heaps);
-
-                        ImGui_ImplDX12_NewFrame();
-                        ImGui_ImplWin32_NewFrame();
-                        ImGui::NewFrame();
-
-                        Overlay::Render(statusCopy);
-
-                        ImGui::Render();
-                        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_CommandList);
-
-                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                        g_CommandList->ResourceBarrier(1, &barrier);
-
-                        if (SUCCEEDED(g_CommandList->Close())) {
-                            ID3D12CommandList* cmdLists[] = { g_CommandList };
-                            // Call original ExecuteCommandLists directly to avoid re-entering hkExecute.
-                            if (oExecute) {
-                                oExecute(g_CommandQueue, 1, cmdLists);
-                            } else {
-                                g_CommandQueue->ExecuteCommandLists(1, cmdLists);
-                            }
-                            g_FenceValue++;
-                            if (SUCCEEDED(g_CommandQueue->Signal(g_Fence, g_FenceValue))) {
-                                g_FrameFenceValues[frameIndex] = g_FenceValue;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    HRESULT hr = oPresent(swapChain, sync, flags);
-    t_InPresent = false;
-    return hr;
-}
-
-struct VTableTarget {
-    std::string module;
-    uintptr_t   rva = 0;
-};
-
-struct VTableProbeResult {
-    VTableTarget execute;
-    VTableTarget present;
-    VTableTarget resizeBuffers;
-    VTableTarget resizeBuffers1;
-    bool ok() const
-    {
-        return !execute.module.empty() && execute.rva != 0 &&
-               !present.module.empty() && present.rva != 0 &&
-               !resizeBuffers.module.empty() && resizeBuffers.rva != 0;
-    }
-};
-
-static bool DescribeCodeAddress(void* addr, VTableTarget& out)
-{
-    if (!addr) return false;
-    HMODULE mod = nullptr;
-    if (!GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(addr),
-            &mod) || !mod)
-    {
-        return false;
-    }
-    char path[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameA(mod, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return false;
-    out.module = std::filesystem::path(path).filename().string();
-    out.rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
-    return out.rva != 0;
-}
-
-static bool TrimQuotesInPlace(std::wstring& s)
-{
-    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
-    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
-    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
-        s = s.substr(1, s.size() - 2);
-    }
-    return !s.empty();
-}
-
-static bool RunVTableProbeToFile(const std::filesystem::path& outPath)
-{
-    WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0L, 0L, GetModuleHandle(nullptr), nullptr, nullptr, nullptr, nullptr, "VoNProbeWin", nullptr };
-    RegisterClassExA(&wc);
-    HWND dummyHwnd = CreateWindowA("VoNProbeWin", "", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!dummyHwnd) {
-        UnregisterClassA("VoNProbeWin", wc.hInstance);
-        return false;
-    }
-
-    IDXGIFactory4* factory = nullptr;
-    IDXGIAdapter1* adapter = nullptr;
-    ID3D12Device* device = nullptr;
-    ID3D12CommandQueue* queue = nullptr;
-    IDXGISwapChain1* swapChain1 = nullptr;
-    IDXGISwapChain3* swapChain3 = nullptr;
-    VTableProbeResult result{};
-
-    auto cleanup = [&]() {
-        SafeRelease(swapChain3);
-        SafeRelease(swapChain1);
-        SafeRelease(queue);
-        SafeRelease(device);
-        SafeRelease(adapter);
-        SafeRelease(factory);
-        DestroyWindow(dummyHwnd);
-        UnregisterClassA("VoNProbeWin", wc.hInstance);
+    static const Gdiplus::Color kStatusColors[7] = {
+        Gdiplus::Color(255, 115, 166,  38), // Poison
+        Gdiplus::Color(255, 191,  64,  26), // Rot
+        Gdiplus::Color(255, 217,  26,  26), // Bleed
+        Gdiplus::Color(255, 140, 140, 115), // Blight
+        Gdiplus::Color(255, 102, 179, 230), // Frost
+        Gdiplus::Color(255, 128, 102, 191), // Sleep
+        Gdiplus::Color(255, 242, 179,  26), // Madness
+    };
+    static const wchar_t* kStatusNames[7] = {
+        L"Poison", L"Rot", L"Bleed", L"Blight", L"Frost", L"Sleep", L"Madness"
     };
 
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
-        cleanup();
-        return false;
+    EnemyStatus st = rawStatus;
+    bool isPreview = false;
+    if (!st.valid && showSettings) {
+        st.valid = true;
+        st.hp = 6800;
+        st.maxHp = 10000;
+        st.stagger = 42.0f;
+        st.maxStagger = 120.0f;
+        isPreview = true;
+    }
+    (void)clientW;
+
+    float baseScale = (static_cast<float>(clientH) / 1080.0f) * uiScale;
+    baseScale = std::max(baseScale, 0.35f);
+
+    float padX = 12.0f * baseScale;
+    float padY = 10.0f * baseScale;
+    float contentW = 320.0f * baseScale;
+    int bmpW = std::max(120, static_cast<int>(std::ceil(contentW + padX * 2.0f)));
+
+    float fontPx = std::max(10.0f, 15.0f * baseScale * fontScale);
+    float rowLabelH = fontPx * 1.32f;
+    float hpBarH = std::max(5.0f, 11.0f * baseScale);
+    float poiseBarH = std::max(4.0f, 7.0f * baseScale);
+    float effBarH = std::max(3.0f, 5.0f * baseScale);
+    float gap = std::max(3.0f, 5.0f * baseScale);
+
+    bool showPoise = alwaysStagger || st.stagger > 0.0f;
+    int effCount = 0;
+    for (int i = 0; i < 7; i++) {
+        if (alwaysEffects || st.effects[i].current > 0) effCount++;
     }
 
-    // Prefer WARP so we never spin up the dGPU or touch vendor NGX/DRS stacks in the probe child.
-    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) || !adapter) {
-        if (FAILED(factory->EnumAdapters1(0, &adapter)) || !adapter) {
-            cleanup();
-            return false;
+    float totalH = padY * 2.0f + rowLabelH + hpBarH;
+    if (showPoise) {
+        totalH += gap + rowLabelH + poiseBarH;
+    }
+    if (effCount > 0) {
+        totalH += gap * 2.0f + 1.0f;
+        totalH += effCount * (rowLabelH + effBarH + gap);
+    }
+    int bmpH = std::max(40, static_cast<int>(std::ceil(totalH)));
+
+    BYTE a255 = static_cast<BYTE>(std::clamp(alpha, 0.15f, 1.0f) * 255.0f);
+    BYTE bgA = static_cast<BYTE>(std::clamp(alpha * (showSettings ? 0.72f : 0.42f), 0.10f, 0.90f) * 255.0f);
+    BYTE barBgA = static_cast<BYTE>(std::clamp(alpha * 0.75f, 0.25f, 0.95f) * 255.0f);
+    BYTE brdA = static_cast<BYTE>(showSettings ? 160 : 75);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = bmpW;
+    bmi.bmiHeader.biHeight = -bmpH; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screenDC = GetDC(nullptr);
+    HDC memDC = CreateCompatibleDC(screenDC);
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hBmp || !bits) {
+        if (hBmp) DeleteObject(hBmp);
+        DeleteDC(memDC);
+        ReleaseDC(nullptr, screenDC);
+        return;
+    }
+    std::memset(bits, 0, static_cast<size_t>(bmpW) * static_cast<size_t>(bmpH) * 4);
+    HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
+
+    {
+        Gdiplus::Bitmap wrapper(bmpW, bmpH, bmpW * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Graphics g(&wrapper);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        // Backdrop panel
+        Gdiplus::GraphicsPath cardPath;
+        AddRoundedRectPath(cardPath, 0.5f, 0.5f, static_cast<float>(bmpW - 1), static_cast<float>(bmpH - 1), 6.0f * baseScale);
+        Gdiplus::SolidBrush cardBrush(Gdiplus::Color(bgA, 12, 12, 16));
+        g.FillPath(&cardBrush, &cardPath);
+        Gdiplus::Pen cardPen(Gdiplus::Color(brdA, showSettings ? 255 : 200, showSettings ? 220 : 200, showSettings ? 120 : 210), 1.0f);
+        g.DrawPath(&cardPen, &cardPath);
+
+        Gdiplus::FontFamily fam(L"Segoe UI");
+        Gdiplus::Font font(&fam, fontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat leftFmt;
+        leftFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+        leftFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::StringFormat rightFmt;
+        rightFmt.SetAlignment(Gdiplus::StringAlignmentFar);
+        rightFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        Gdiplus::Color colHp(a255, 224, 62, 50);
+        Gdiplus::Color colHpFill(a255, 194, 42, 32);
+        Gdiplus::Color colStag(a255, 232, 232, 238);
+        Gdiplus::Color colBarBg(barBgA, 28, 30, 38);
+        Gdiplus::Color colBarBrd(std::min<BYTE>(255, static_cast<BYTE>(barBgA + 20)), 180, 180, 190);
+        Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(static_cast<BYTE>(a255 * 0.8f), 0, 0, 0));
+
+        auto drawRowText = [&](float ry, const std::wstring& left, const std::wstring& right, const Gdiplus::Color& col) {
+            Gdiplus::RectF rc(padX, ry, contentW, rowLabelH);
+            Gdiplus::RectF rcS(padX + 1.0f, ry + 1.0f, contentW, rowLabelH);
+            Gdiplus::SolidBrush br(col);
+            g.DrawString(left.c_str(), -1, &font, rcS, &leftFmt, &shadowBrush);
+            g.DrawString(left.c_str(), -1, &font, rc, &leftFmt, &br);
+            if (showVals && !right.empty()) {
+                g.DrawString(right.c_str(), -1, &font, rcS, &rightFmt, &shadowBrush);
+                g.DrawString(right.c_str(), -1, &font, rc, &rightFmt, &br);
+            }
+        };
+
+        float y = padY;
+        wchar_t valBuf[64];
+
+        // HP
+        swprintf_s(valBuf, L"%d / %d", st.hp, st.maxHp);
+        drawRowText(y, isPreview ? L"HP (Preview)" : L"HP", valBuf, colHp);
+        y += rowLabelH;
+        float hpRatio = (st.maxHp > 0) ? static_cast<float>(st.hp) / static_cast<float>(st.maxHp) : 0.0f;
+        DrawBar(g, padX, y, contentW, hpBarH, hpRatio, colHpFill, colBarBg, colBarBrd);
+        y += hpBarH;
+
+        // Poise / Stagger
+        if (showPoise) {
+            y += gap;
+            float sCur = std::max(0.0f, st.stagger);
+            float sMax = std::max(0.0f, st.maxStagger);
+            if (st.maxStagger < 0.0f) {
+                swprintf_s(valBuf, L"- / -");
+            } else {
+                swprintf_s(valBuf, L"%.0f / %.0f", sCur, sMax);
+            }
+            drawRowText(y, L"Poise", valBuf, colStag);
+            y += rowLabelH;
+            float sRatio = (sMax > 0.0f) ? (sCur / sMax) : 0.0f;
+            DrawBar(g, padX, y, contentW, poiseBarH, sRatio, colStag, colBarBg, colBarBrd);
+            y += poiseBarH;
+        }
+
+        // Status Effects
+        if (effCount > 0) {
+            y += gap;
+            Gdiplus::Pen sepPen(Gdiplus::Color(static_cast<BYTE>(a255 * 0.35f), 220, 220, 230), 1.0f);
+            g.DrawLine(&sepPen, padX, y, padX + contentW, y);
+            y += gap;
+
+            for (int i = 0; i < 7; i++) {
+                if (!alwaysEffects && st.effects[i].current <= 0) continue;
+                Gdiplus::Color ec(a255, kStatusColors[i].GetR(), kStatusColors[i].GetG(), kStatusColors[i].GetB());
+                std::wstring nm = (st.effects[i].name && *st.effects[i].name) ? ToWide(st.effects[i].name) : kStatusNames[i];
+                swprintf_s(valBuf, L"%d / %d", st.effects[i].current, st.effects[i].max);
+                drawRowText(y, nm, valBuf, ec);
+                y += rowLabelH;
+                float eRatio = (st.effects[i].max > 0) ? static_cast<float>(st.effects[i].current) / static_cast<float>(st.effects[i].max) : 0.0f;
+                DrawBar(g, padX, y, contentW, effBarH, eRatio, ec, colBarBg, colBarBrd);
+                y += effBarH + gap;
+            }
         }
     }
 
-    if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) || !device) {
-        cleanup();
-        return false;
-    }
+    POINT dstPt{ screenX, screenY };
+    SIZE wndSz{ bmpW, bmpH };
+    POINT srcPt{ 0, 0 };
+    BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(hwnd, screenDC, &dstPt, &wndSz, memDC, &srcPt, 0, &bf, ULW_ALPHA);
 
-    D3D12_COMMAND_QUEUE_DESC qdesc{};
-    qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (FAILED(device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue))) || !queue) {
-        cleanup();
-        return false;
-    }
+    g_LastBmpW = bmpW;
+    g_LastBmpH = bmpH;
 
-    DXGI_SWAP_CHAIN_DESC1 scdesc{};
-    scdesc.Width = 64;
-    scdesc.Height = 64;
-    scdesc.BufferCount = 2;
-    scdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scdesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scdesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scdesc.SampleDesc.Count = 1;
-
-    if (FAILED(factory->CreateSwapChainForHwnd(queue, dummyHwnd, &scdesc, nullptr, nullptr, &swapChain1)) || !swapChain1) {
-        cleanup();
-        return false;
-    }
-
-    void** vtableQueue = *reinterpret_cast<void***>(queue);
-    void** vtableSwap = *reinterpret_cast<void***>(swapChain1);
-    DescribeCodeAddress(vtableQueue[10], result.execute);
-    DescribeCodeAddress(vtableSwap[8], result.present);
-    DescribeCodeAddress(vtableSwap[13], result.resizeBuffers);
-
-    if (SUCCEEDED(swapChain1->QueryInterface(IID_PPV_ARGS(&swapChain3))) && swapChain3) {
-        void** vtableSwap3 = *reinterpret_cast<void***>(swapChain3);
-        DescribeCodeAddress(vtableSwap3[39], result.resizeBuffers1);
-    }
-
-    cleanup();
-    if (!result.ok()) return false;
-
-    std::ofstream out(outPath, std::ios::trunc);
-    if (!out.is_open()) return false;
-    out << "Execute=" << result.execute.module << "," << std::hex << result.execute.rva << "\n";
-    out << "Present=" << result.present.module << "," << std::hex << result.present.rva << "\n";
-    out << "ResizeBuffers=" << result.resizeBuffers.module << "," << std::hex << result.resizeBuffers.rva << "\n";
-    if (!result.resizeBuffers1.module.empty() && result.resizeBuffers1.rva != 0) {
-        out << "ResizeBuffers1=" << result.resizeBuffers1.module << "," << std::hex << result.resizeBuffers1.rva << "\n";
-    }
-    return true;
+    SelectObject(memDC, oldBmp);
+    DeleteObject(hBmp);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
 }
 
-static bool ParseProbeFile(const std::filesystem::path& path, VTableProbeResult& out)
-{
-    std::ifstream in(path);
-    if (!in.is_open()) return false;
-    std::string line;
-    while (std::getline(in, line)) {
-        size_t eq = line.find('=');
-        size_t comma = line.find(',');
-        if (eq == std::string::npos || comma == std::string::npos || comma <= eq + 1) continue;
-        std::string key = line.substr(0, eq);
-        std::string mod = line.substr(eq + 1, comma - eq - 1);
-        std::string rvaStr = line.substr(comma + 1);
-        uintptr_t rva = 0;
-        std::istringstream iss(rvaStr);
-        iss >> std::hex >> rva;
-        if (mod.empty() || rva == 0) continue;
+// Lightweight native Win32 settings popup (toggled by ~ or Insert; real clickable cursor).
+enum SettingsCtrlId : int {
+    ID_CHK_STAGGER = 101,
+    ID_CHK_EFFECTS = 102,
+    ID_CHK_VALUES  = 103,
+    ID_BTN_OP_DN   = 110,
+    ID_BTN_OP_UP   = 111,
+    ID_BTN_UI_DN   = 112,
+    ID_BTN_UI_UP   = 113,
+    ID_BTN_FN_DN   = 114,
+    ID_BTN_FN_UP   = 115,
+    ID_BTN_LEFT    = 120,
+    ID_BTN_RIGHT   = 121,
+    ID_BTN_UP      = 122,
+    ID_BTN_DOWN    = 123,
+    ID_BTN_RELOAD  = 130,
+    ID_BTN_RESET   = 131,
+    ID_BTN_CLOSE   = 132,
+    ID_LBL_INFO    = 140,
+};
 
-        if (key == "Execute") out.execute = { mod, rva };
-        else if (key == "Present") out.present = { mod, rva };
-        else if (key == "ResizeBuffers") out.resizeBuffers = { mod, rva };
-        else if (key == "ResizeBuffers1") out.resizeBuffers1 = { mod, rva };
-    }
-    return out.ok();
-}
-
-static bool ProbeVTablesOutOfProcess(VTableProbeResult& out)
+static void RefreshSettingsLabels(HWND hwnd)
 {
-    HMODULE selfMod = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&ProbeVTablesOutOfProcess),
-            &selfMod) || !selfMod)
+    if (!hwnd) return;
+    float alpha, uiScale, fontScale, posX, posY;
+    bool stag, eff, vals;
     {
-        Log("GetModuleHandleExW(self) failed: err=%lu", GetLastError());
-        return false;
+        std::lock_guard<std::mutex> lock(g_Mutex);
+        alpha = g_Alpha; uiScale = g_UIScale; fontScale = g_FontScale;
+        posX = g_PosX; posY = g_PosY;
+        stag = g_AlwaysShowStagger; eff = g_AlwaysShowEffects; vals = g_ShowNumericalValues;
     }
-
-    wchar_t dllPathW[MAX_PATH] = {};
-    DWORD dllLen = GetModuleFileNameW(selfMod, dllPathW, MAX_PATH);
-    if (dllLen == 0 || dllLen >= MAX_PATH) {
-        Log("GetModuleFileNameW(self) failed: err=%lu", GetLastError());
-        return false;
-    }
-
-    std::filesystem::path dllPath(dllPathW);
-    std::filesystem::path dllDir = dllPath.parent_path();
-    std::wstring dllName = dllPath.filename().wstring();
-
-    wchar_t sysDir[MAX_PATH] = {};
-    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) {
-        Log("GetSystemDirectoryW failed: err=%lu", GetLastError());
-        return false;
-    }
-    std::filesystem::path rundllPath = std::filesystem::path(sysDir) / L"rundll32.exe";
-
-    wchar_t tempDir[MAX_PATH] = {};
-    std::filesystem::path probeFile;
-    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
-        probeFile = std::filesystem::path(tempDir) / (L"von_vtable_probe_" + std::to_wstring(GetCurrentProcessId()) + L".txt");
-    } else {
-        probeFile = dllDir / (L"von_vtable_probe_" + std::to_wstring(GetCurrentProcessId()) + L".txt");
-    }
-
-    DeleteFileW(probeFile.c_str());
-
-    // Invoke rundll32 with cwd=dllDir so the DLL arg has no spaces, and CREATE_NO_WINDOW prevents console flashes.
-    // Pass ProbeVTables (without trailing W) so rundll32 resolves ProbeVTablesW and passes UTF-16 LPWSTR.
-    std::wstring cmd = L"\"" + rundllPath.wstring() + L"\" " + dllName + L",ProbeVTables \"" + probeFile.wstring() + L"\"";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-
-    if (!CreateProcessW(
-            rundllPath.c_str(),
-            cmd.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            dllDir.c_str(),
-            &si,
-            &pi))
-    {
-        Log("CreateProcessW(rundll32) failed: err=%lu", GetLastError());
-        return false;
-    }
-
-    DWORD waitRes = WaitForSingleObject(pi.hProcess, 10000);
-    if (waitRes != WAIT_OBJECT_0) {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        DeleteFileW(probeFile.c_str());
-        Log("VTable probe child timed out (wait=%lu)", waitRes);
-        return false;
-    }
-
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-
-    bool ok = ParseProbeFile(probeFile, out);
-    DeleteFileW(probeFile.c_str());
-    if (!ok) {
-        Log("Failed to parse VTable probe output");
-    }
-    return ok;
+    CheckDlgButton(hwnd, ID_CHK_STAGGER, stag ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, ID_CHK_EFFECTS, eff ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, ID_CHK_VALUES, vals ? BST_CHECKED : BST_UNCHECKED);
+    wchar_t buf[160];
+    swprintf_s(buf, L"Opacity: %.2f   Scale: %.2f   Font: %.2f   Pos: (%.0f, %.0f)", alpha, uiScale, fontScale, posX, posY);
+    SetDlgItemTextW(hwnd, ID_LBL_INFO, buf);
 }
 
-static void* ResolveTargetInCurrentProcess(const VTableTarget& t)
+static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    if (t.module.empty() || t.rva == 0) return nullptr;
-    HMODULE mod = GetModuleHandleA(t.module.c_str());
-    if (!mod) return nullptr;
-    void* addr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mod) + t.rva);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0) return nullptr;
-    if (mbi.State != MEM_COMMIT) return nullptr;
-    DWORD prot = mbi.Protect & 0xFF;
-    if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) {
-        return nullptr;
+    switch (msg) {
+    case WM_CREATE: {
+        HFONT hf = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id) {
+            HWND c = CreateWindowW(cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(hf), TRUE);
+            return c;
+        };
+        mk(L"STATIC", L"Opacity: --   Scale: --   Font: --   Pos: (--, --)", 0, 12, 10, 326, 20, ID_LBL_INFO);
+        mk(L"BUTTON", L"Opacity -", BS_PUSHBUTTON, 12, 34, 76, 24, ID_BTN_OP_DN);
+        mk(L"BUTTON", L"Opacity +", BS_PUSHBUTTON, 92, 34, 76, 24, ID_BTN_OP_UP);
+        mk(L"BUTTON", L"Scale -",   BS_PUSHBUTTON, 180, 34, 76, 24, ID_BTN_UI_DN);
+        mk(L"BUTTON", L"Scale +",   BS_PUSHBUTTON, 260, 34, 76, 24, ID_BTN_UI_UP);
+        mk(L"BUTTON", L"Font -",    BS_PUSHBUTTON, 12, 64, 76, 24, ID_BTN_FN_DN);
+        mk(L"BUTTON", L"Font +",    BS_PUSHBUTTON, 92, 64, 76, 24, ID_BTN_FN_UP);
+        mk(L"BUTTON", L"Pos X-",    BS_PUSHBUTTON, 180, 64, 38, 24, ID_BTN_LEFT);
+        mk(L"BUTTON", L"X+",        BS_PUSHBUTTON, 220, 64, 36, 24, ID_BTN_RIGHT);
+        mk(L"BUTTON", L"Y-",        BS_PUSHBUTTON, 260, 64, 36, 24, ID_BTN_UP);
+        mk(L"BUTTON", L"Y+",        BS_PUSHBUTTON, 300, 64, 36, 24, ID_BTN_DOWN);
+        mk(L"BUTTON", L"Always Show Poise",   BS_AUTOCHECKBOX, 12, 98, 160, 22, ID_CHK_STAGGER);
+        mk(L"BUTTON", L"Always Show Status",  BS_AUTOCHECKBOX, 180, 98, 160, 22, ID_CHK_EFFECTS);
+        mk(L"BUTTON", L"Show Numeric Values", BS_AUTOCHECKBOX, 12, 124, 180, 22, ID_CHK_VALUES);
+        mk(L"BUTTON", L"Reload INI", BS_PUSHBUTTON, 12, 156, 100, 26, ID_BTN_RELOAD);
+        mk(L"BUTTON", L"Reset",      BS_PUSHBUTTON, 124, 156, 90, 26, ID_BTN_RESET);
+        mk(L"BUTTON", L"Save & Close", BS_PUSHBUTTON, 226, 156, 110, 26, ID_BTN_CLOSE);
+        RefreshSettingsLabels(hwnd);
+        return 0;
     }
-    return addr;
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        bool changed = true;
+        switch (id) {
+        case ID_CHK_STAGGER: { std::lock_guard<std::mutex> l(g_Mutex); g_AlwaysShowStagger = (IsDlgButtonChecked(hwnd, id) == BST_CHECKED); g_SettingsDirty = true; break; }
+        case ID_CHK_EFFECTS: { std::lock_guard<std::mutex> l(g_Mutex); g_AlwaysShowEffects = (IsDlgButtonChecked(hwnd, id) == BST_CHECKED); g_SettingsDirty = true; break; }
+        case ID_CHK_VALUES:  { std::lock_guard<std::mutex> l(g_Mutex); g_ShowNumericalValues = (IsDlgButtonChecked(hwnd, id) == BST_CHECKED); g_SettingsDirty = true; break; }
+        case ID_BTN_OP_DN:   { std::lock_guard<std::mutex> l(g_Mutex); g_Alpha = std::max(0.15f, g_Alpha - 0.05f); g_SettingsDirty = true; break; }
+        case ID_BTN_OP_UP:   { std::lock_guard<std::mutex> l(g_Mutex); g_Alpha = std::min(1.00f, g_Alpha + 0.05f); g_SettingsDirty = true; break; }
+        case ID_BTN_UI_DN:   { std::lock_guard<std::mutex> l(g_Mutex); g_UIScale = std::max(0.40f, g_UIScale - 0.05f); g_SettingsDirty = true; break; }
+        case ID_BTN_UI_UP:   { std::lock_guard<std::mutex> l(g_Mutex); g_UIScale = std::min(2.50f, g_UIScale + 0.05f); g_SettingsDirty = true; break; }
+        case ID_BTN_FN_DN:   { std::lock_guard<std::mutex> l(g_Mutex); g_FontScale = std::max(0.50f, g_FontScale - 0.05f); g_SettingsDirty = true; break; }
+        case ID_BTN_FN_UP:   { std::lock_guard<std::mutex> l(g_Mutex); g_FontScale = std::min(2.00f, g_FontScale + 0.05f); g_SettingsDirty = true; break; }
+        case ID_BTN_LEFT:    { std::lock_guard<std::mutex> l(g_Mutex); g_PosX -= 15.0f; g_SettingsDirty = true; break; }
+        case ID_BTN_RIGHT:   { std::lock_guard<std::mutex> l(g_Mutex); g_PosX += 15.0f; g_SettingsDirty = true; break; }
+        case ID_BTN_UP:      { std::lock_guard<std::mutex> l(g_Mutex); g_PosY -= 15.0f; g_SettingsDirty = true; break; }
+        case ID_BTN_DOWN:    { std::lock_guard<std::mutex> l(g_Mutex); g_PosY += 15.0f; g_SettingsDirty = true; break; }
+        case ID_BTN_RELOAD:  LoadSettings(); break;
+        case ID_BTN_RESET: {
+            std::lock_guard<std::mutex> l(g_Mutex);
+            g_Alpha = 0.68f; g_UIScale = 0.72f; g_FontScale = 0.90f;
+            g_PosX = 40.0f; g_PosY = 141.0f;
+            g_AlwaysShowStagger = true; g_AlwaysShowEffects = false; g_ShowNumericalValues = true;
+            g_SettingsDirty = true;
+            break;
+        }
+        case ID_BTN_CLOSE: {
+            SaveSettings();
+            std::lock_guard<std::mutex> l(g_Mutex);
+            g_ShowSettings = false;
+            g_SettingsDirty = true;
+            ShowWindow(hwnd, SW_HIDE);
+            break;
+        }
+        default: changed = false; break;
+        }
+        if (changed) RefreshSettingsLabels(hwnd);
+        return 0;
+    }
+    case WM_CLOSE: {
+        SaveSettings();
+        std::lock_guard<std::mutex> l(g_Mutex);
+        g_ShowSettings = false;
+        g_SettingsDirty = true;
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    }
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
 }
 
-extern "C" __declspec(dllexport) void CALLBACK ProbeVTablesW(HWND, HINSTANCE, LPWSTR lpszCmdLine, int)
+static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    if (!lpszCmdLine) return;
-    std::wstring arg(lpszCmdLine);
-    if (!TrimQuotesInPlace(arg)) return;
-    RunVTableProbeToFile(std::filesystem::path(arg));
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void UiThreadMain()
+{
+    g_UiThreadId = GetCurrentThreadId();
+
+    Gdiplus::GdiplusStartupInput gdipInput;
+    ULONG_PTR gdipToken = 0;
+    if (Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr) != Gdiplus::Ok) {
+        Log("GdiplusStartup failed.");
+        return;
+    }
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = OverlayWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"VoNGdiOverlay";
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW swc{};
+    swc.cbSize = sizeof(swc);
+    swc.lpfnWndProc = SettingsWndProc;
+    swc.hInstance = hInst;
+    swc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    swc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    swc.lpszClassName = L"VoNGdiSettings";
+    RegisterClassExW(&swc);
+
+    g_OverlayHwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"VoNGdiOverlay", L"", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
+
+    g_SettingsHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"VoNGdiSettings", L"Vision of Nightreign Settings [~/Insert]",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        40, 260, 360, 226, nullptr, nullptr, hInst, nullptr);
+
+    if (!g_OverlayHwnd) {
+        Log("CreateWindowExW(overlay) failed: err=%lu", GetLastError());
+        Gdiplus::GdiplusShutdown(gdipToken);
+        return;
+    }
+    Log("Overlay window ready (zero DX12/DXGI hooks).");
+
+    bool wasMenuKey = false;
+    ULONGLONG lastWndSearch = 0;
+
+    while (!g_StopRequested.load(std::memory_order_acquire)) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                g_StopRequested.store(true, std::memory_order_release);
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (g_StopRequested.load(std::memory_order_acquire)) break;
+
+        ULONGLONG now = GetTickCount64();
+        if (!g_GameHwnd || !IsWindow(g_GameHwnd) || (now - lastWndSearch) > 1500) {
+            HWND found = FindGameWindow();
+            if (found && found != g_GameHwnd) {
+                g_GameHwnd = found;
+                Log("Game window found: %p", g_GameHwnd);
+            }
+            lastWndSearch = now;
+        }
+
+        EnemyStatus st{};
+        float alpha, uiScale, fontScale, posX, posY;
+        bool alwaysStagger, alwaysEffects, showVals, showSettings, dirty;
+        int menuKey;
+        {
+            std::lock_guard<std::mutex> lock(g_Mutex);
+            st = g_LatestStatus;
+            alpha = g_Alpha;
+            uiScale = g_UIScale;
+            fontScale = g_FontScale;
+            posX = g_PosX;
+            posY = g_PosY;
+            alwaysStagger = g_AlwaysShowStagger;
+            alwaysEffects = g_AlwaysShowEffects;
+            showVals = g_ShowNumericalValues;
+            showSettings = g_ShowSettings;
+            dirty = g_SettingsDirty;
+            menuKey = g_MenuKeyVSC;
+        }
+
+        HWND fg = GetForegroundWindow();
+        bool gameActive = g_GameHwnd && !IsIconic(g_GameHwnd) && (fg == g_GameHwnd || fg == g_SettingsHwnd);
+
+        // Toggle settings popup with [~] (or configured MenuKeyCode) or [Insert]
+        if (gameActive) {
+            bool isMenuKey = ((GetAsyncKeyState(menuKey) & 0x8000) != 0) || ((GetAsyncKeyState(VK_INSERT) & 0x8000) != 0);
+            if (isMenuKey && !wasMenuKey) {
+                showSettings = !showSettings;
+                {
+                    std::lock_guard<std::mutex> lock(g_Mutex);
+                    g_ShowSettings = showSettings;
+                    g_SettingsDirty = true;
+                }
+                dirty = true;
+                if (g_SettingsHwnd) {
+                    if (showSettings) {
+                        RefreshSettingsLabels(g_SettingsHwnd);
+                        ShowWindow(g_SettingsHwnd, SW_SHOW);
+                        SetForegroundWindow(g_SettingsHwnd);
+                    } else {
+                        SaveSettings();
+                        ShowWindow(g_SettingsHwnd, SW_HIDE);
+                    }
+                }
+            }
+            wasMenuKey = isMenuKey;
+        } else {
+            wasMenuKey = false;
+        }
+
+        bool wantVisible = gameActive && (st.valid || showSettings);
+        if (!wantVisible) {
+            if (g_OverlayVisible) {
+                ShowWindow(g_OverlayHwnd, SW_HIDE);
+                g_OverlayVisible = false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+
+        RECT rc{};
+        POINT origin{ 0, 0 };
+        if (!GetClientRect(g_GameHwnd, &rc) || !ClientToScreen(g_GameHwnd, &origin)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        int clientW = rc.right - rc.left;
+        int clientH = rc.bottom - rc.top;
+        if (clientW < 200 || clientH < 200) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+
+        int screenX = origin.x + static_cast<int>(std::lround(posX));
+        int screenY = origin.y + static_cast<int>(std::lround(posY));
+
+        bool needRedraw = dirty || !g_LastHadData || (showSettings != g_LastShowSettings)
+            || (clientW != g_LastClientW) || (clientH != g_LastClientH)
+            || !StatusEqual(st, g_LastRendered);
+
+        if (needRedraw) {
+            RenderOverlayBitmap(
+                g_OverlayHwnd, st, clientW, clientH, screenX, screenY,
+                alpha, uiScale, fontScale, alwaysStagger, alwaysEffects, showVals, showSettings);
+            g_LastRendered = st;
+            g_LastHadData = true;
+            g_LastShowSettings = showSettings;
+            g_LastClientW = clientW;
+            g_LastClientH = clientH;
+            g_LastScreenX = screenX;
+            g_LastScreenY = screenY;
+            if (dirty) {
+                std::lock_guard<std::mutex> lock(g_Mutex);
+                g_SettingsDirty = false;
+            }
+        } else if (screenX != g_LastScreenX || screenY != g_LastScreenY) {
+            SetWindowPos(g_OverlayHwnd, HWND_TOPMOST, screenX, screenY, g_LastBmpW, g_LastBmpH,
+                SWP_NOACTIVATE | SWP_NOSIZE);
+            g_LastScreenX = screenX;
+            g_LastScreenY = screenY;
+        }
+
+        if (!g_OverlayVisible) {
+            ShowWindow(g_OverlayHwnd, SW_SHOWNOACTIVATE);
+            g_OverlayVisible = true;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    if (g_SettingsHwnd) { DestroyWindow(g_SettingsHwnd); g_SettingsHwnd = nullptr; }
+    if (g_OverlayHwnd)  { DestroyWindow(g_OverlayHwnd);  g_OverlayHwnd = nullptr; }
+    UnregisterClassW(L"VoNGdiSettings", hInst);
+    UnregisterClassW(L"VoNGdiOverlay", hInst);
+    Gdiplus::GdiplusShutdown(gdipToken);
 }
 
 bool Overlay::Initialize()
 {
     LoadSettings();
-
     std::ofstream logFile(GetLogPath(), std::ios::trunc);
     logFile.close();
-    Log("--- Overlay Hook Starting (Safe Out-Of-Process VTable Probe + Lazy 10-bit/HDR DX12 Hook) ---");
+    Log("--- Overlay Starting (Zero-DX12 UpdateLayeredWindow GDI+ Mode - ERSS/DLSS-FG Safe) ---");
 
-    if (MH_Initialize() != MH_OK) {
-        Log("MH_Initialize failed");
-        return false;
-    }
-
-    // Probe real Microsoft DX12/DXGI vtable RVAs in an isolated rundll32 child process so we NEVER call
-    // CreateDXGIFactory/D3D12CreateDevice/CreateSwapChain inside the game process (which poisons ERSS/Streamline).
-    VTableProbeResult probe{};
-    if (!ProbeVTablesOutOfProcess(probe)) {
-        Log("Out-of-process VTable probe failed; aborting hooks to keep ERSS/DLSS clean.");
-        return false;
-    }
-
-    Log("Probe RVAs: Execute=%s+0x%llX Present=%s+0x%llX ResizeBuffers=%s+0x%llX ResizeBuffers1=%s+0x%llX",
-        probe.execute.module.c_str(), static_cast<unsigned long long>(probe.execute.rva),
-        probe.present.module.c_str(), static_cast<unsigned long long>(probe.present.rva),
-        probe.resizeBuffers.module.c_str(), static_cast<unsigned long long>(probe.resizeBuffers.rva),
-        probe.resizeBuffers1.module.c_str(), static_cast<unsigned long long>(probe.resizeBuffers1.rva));
-
-    // Wait for the game to load the target runtime modules (e.g., dxgi.dll & D3D12Core.dll).
-    void* pExecute = nullptr;
-    void* pPresent = nullptr;
-    void* pResize = nullptr;
-    void* pResize1 = nullptr;
-    for (int i = 0; i < 300; i++) {
-        pExecute = ResolveTargetInCurrentProcess(probe.execute);
-        pPresent = ResolveTargetInCurrentProcess(probe.present);
-        pResize = ResolveTargetInCurrentProcess(probe.resizeBuffers);
-        if (!probe.resizeBuffers1.module.empty()) {
-            pResize1 = ResolveTargetInCurrentProcess(probe.resizeBuffers1);
-        }
-        if (pExecute && pPresent && pResize) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    if (!pExecute || !pPresent || !pResize) {
-        Log("Timed out waiting for runtime modules to load (exec=%p present=%p resize=%p).", pExecute, pPresent, pResize);
-        return false;
-    }
-
-    bool ok = true;
-    if (MH_CreateHook(pExecute, hkExecute, reinterpret_cast<void**>(&oExecute)) == MH_OK) {
-        MH_EnableHook(pExecute);
-    } else {
-        Log("MH_CreateHook(Execute) failed at %p", pExecute);
-        ok = false;
-    }
-    if (MH_CreateHook(pPresent, hkPresent, reinterpret_cast<void**>(&oPresent)) == MH_OK) {
-        MH_EnableHook(pPresent);
-    } else {
-        Log("MH_CreateHook(Present) failed at %p", pPresent);
-        ok = false;
-    }
-    if (MH_CreateHook(pResize, hkResizeBuffers, reinterpret_cast<void**>(&oResizeBuffers)) == MH_OK) {
-        MH_EnableHook(pResize);
-    } else {
-        Log("MH_CreateHook(ResizeBuffers) failed at %p", pResize);
-        ok = false;
-    }
-    if (pResize1 && MH_CreateHook(pResize1, hkResizeBuffers1, reinterpret_cast<void**>(&oResizeBuffers1)) == MH_OK) {
-        MH_EnableHook(pResize1);
-    }
-
-    if (!ok) {
-        Log("One or more DX12/DXGI hooks failed.");
-        return false;
-    }
-
-    Log("DX12 hooks installed on raw runtime (exec=%p present=%p resize=%p resize1=%p).",
-        pExecute, pPresent, pResize, pResize1);
+    g_StopRequested.store(false, std::memory_order_release);
+    g_UiThread = std::thread(UiThreadMain);
     return true;
 }
 
 void Overlay::UpdateAndRender(const EnemyStatus& status)
 {
-    std::lock_guard<std::mutex> lock(g_StatusMutex);
+    std::lock_guard<std::mutex> lock(g_Mutex);
     g_LatestStatus = status;
 }
 
-void Overlay::Render(const EnemyStatus& status)
+void Overlay::Render(const EnemyStatus&)
 {
-    ImGui::GetStyle().Alpha = g_Alpha;
-
-    static const ImVec4 COLOR_POISON   = ImVec4(0.45f, 0.65f, 0.15f, 1.0f);
-    static const ImVec4 COLOR_ROT      = ImVec4(0.75f, 0.25f, 0.10f, 1.0f);
-    static const ImVec4 COLOR_BLEED    = ImVec4(0.85f, 0.10f, 0.10f, 1.0f);
-    static const ImVec4 COLOR_BLIGHT   = ImVec4(0.55f, 0.55f, 0.45f, 1.0f);
-    static const ImVec4 COLOR_FROST    = ImVec4(0.40f, 0.70f, 0.90f, 1.0f);
-    static const ImVec4 COLOR_SLEEP    = ImVec4(0.50f, 0.40f, 0.75f, 1.0f);
-    static const ImVec4 COLOR_MADNESS  = ImVec4(0.95f, 0.70f, 0.10f, 1.0f);
-    static const ImVec4 COLOR_HP       = ImVec4(0.75f, 0.15f, 0.10f, 1.0f);
-    static const ImVec4 COLOR_STAGGER  = ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
-    const ImVec4 statusColors[7] = { COLOR_POISON, COLOR_ROT, COLOR_BLEED, COLOR_BLIGHT, COLOR_FROST, COLOR_SLEEP, COLOR_MADNESS };
-
-    float baseScale = (ImGui::GetIO().DisplaySize.y / 1080.0f) * g_UIScale;
-    if (baseScale < 0.1f) baseScale = 0.1f;
-
-    if (status.valid || g_ShowSettings) {
-        float windowWidth = 320.0f * baseScale;
-
-        ImGuiCond posCond = g_ShowSettings ? ImGuiCond_Appearing : ImGuiCond_Always;
-        ImGui::SetNextWindowPos(ImVec2(g_PosX, g_PosY), posCond);
-        ImGui::SetNextWindowSize(ImVec2(windowWidth, 0.0f), ImGuiCond_Always);
-
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.05f, 0.05f, g_ShowSettings ? 0.7f : 0.0f));
-        ImGui::PushStyleColor(ImGuiCol_Border, g_ShowSettings ? ImVec4(1, 1, 1, 0.5f) : ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * baseScale, 10.0f * baseScale));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * baseScale, 4.0f * baseScale));
-
-        ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_AlwaysAutoResize;
-        if (!g_ShowSettings) {
-            flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground;
-        }
-
-        if (ImGui::Begin("Vision of Nightreign ##Main", nullptr, flags)) {
-            ImGui::SetWindowFontScale(g_FontScale);
-
-            g_PosX = ImGui::GetWindowPos().x;
-            g_PosY = ImGui::GetWindowPos().y;
-
-            if (status.valid) {
-                ImGui::TextColored(COLOR_HP, "HP");
-                if (g_ShowNumericalValues) {
-                    char hpBuf[64];
-                    sprintf_s(hpBuf, "%d / %d", status.hp, status.maxHp);
-                    float valWidth = ImGui::CalcTextSize(hpBuf).x;
-                    ImGui::SameLine(windowWidth - valWidth - (24.0f * baseScale));
-                    ImGui::TextColored(COLOR_HP, "%s", hpBuf);
-                }
-                float hpRatio = std::clamp(static_cast<float>(status.hp) / static_cast<float>(status.maxHp > 0 ? status.maxHp : 1), 0.0f, 1.0f);
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, COLOR_HP);
-                ImGui::ProgressBar(hpRatio, ImVec2(-1, 12.0f * baseScale), "");
-                ImGui::PopStyleColor();
-
-                if (g_AlwaysShowStagger || status.stagger > 0) {
-                    ImGui::Spacing();
-                    ImGui::TextColored(COLOR_STAGGER, "Poise");
-                    if (g_ShowNumericalValues) {
-                        char sBuf[32];
-                        sprintf_s(sBuf, "%.0f / %.0f", status.stagger, status.maxStagger);
-                        float valWidth = ImGui::CalcTextSize(sBuf).x;
-                        ImGui::SameLine(windowWidth - valWidth - (24.0f * baseScale));
-                        ImGui::TextColored(COLOR_STAGGER, "%s", sBuf);
-                    }
-                    float sRatio = std::clamp(status.stagger / (status.maxStagger > 0 ? status.maxStagger : 1), 0.0f, 1.0f);
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, COLOR_STAGGER);
-                    ImGui::ProgressBar(sRatio, ImVec2(-1, 6.0f * baseScale), "");
-                    ImGui::PopStyleColor();
-                }
-
-                bool anyEff = false;
-                for (int i = 0; i < 7; i++) {
-                    if (status.effects[i].current > 0) anyEff = true;
-                }
-
-                if (anyEff || g_AlwaysShowEffects) {
-                    ImGui::Spacing();
-                    ImGui::Separator();
-                    ImGui::Spacing();
-
-                    for (int i = 0; i < 7; i++) {
-                        if (g_AlwaysShowEffects || status.effects[i].current > 0) {
-                            ImVec4 eColor = statusColors[i];
-
-                            ImGui::TextColored(eColor, "%s", status.effects[i].name);
-
-                            if (g_ShowNumericalValues) {
-                                char eBuf[32];
-                                sprintf_s(eBuf, "%d / %d", status.effects[i].current, status.effects[i].max);
-                                float valWidth = ImGui::CalcTextSize(eBuf).x;
-                                ImGui::SameLine(windowWidth - valWidth - (24.0f * baseScale));
-                                ImGui::TextColored(eColor, "%s", eBuf);
-                            }
-
-                            float eRatio = std::clamp(static_cast<float>(status.effects[i].current) / static_cast<float>(status.effects[i].max > 0 ? status.effects[i].max : 1), 0.0f, 1.0f);
-                            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, eColor);
-                            ImGui::ProgressBar(eRatio, ImVec2(-1, 4.0f * baseScale), "");
-                            ImGui::PopStyleColor();
-                            ImGui::Spacing();
-                        }
-                    }
-                }
-            } else {
-                ImGui::TextDisabled("Waiting for target...");
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar(3);
-        ImGui::PopStyleColor(2);
-    }
-
-    if (g_ShowSettings) {
-        ImGui::SetNextWindowPos(ImVec2(20, ImGui::GetIO().DisplaySize.y - 280), ImGuiCond_Appearing);
-        ImGui::SetNextWindowSize(ImVec2(320, 0));
-        if (ImGui::Begin("Overlay Settings", &g_ShowSettings, ImGuiWindowFlags_NoResize)) {
-            ImGui::SliderFloat("Opacity", &g_Alpha, 0.1f, 1.0f);
-            ImGui::SliderFloat("UI Scale", &g_UIScale, 0.5f, 2.5f);
-            ImGui::SliderFloat("Font Scale", &g_FontScale, 0.5f, 2.0f);
-
-            ImGui::Separator();
-            ImGui::Checkbox("Always Show Poise", &g_AlwaysShowStagger);
-            ImGui::Checkbox("Always Show Status", &g_AlwaysShowEffects);
-            ImGui::Checkbox("Show Numerical Values", &g_ShowNumericalValues);
-
-            ImGui::Separator();
-            if (ImGui::Button("Reload INI")) LoadSettings();
-            ImGui::SameLine();
-            if (ImGui::Button("Reset All")) {
-                g_Alpha = 0.55f;
-                g_UIScale = 1.0f;
-                g_FontScale = 1.0f;
-                g_PosX = 50.0f;
-                g_PosY = 50.0f;
-                g_AlwaysShowStagger = false;
-                g_AlwaysShowEffects = false;
-                g_ShowNumericalValues = true;
-            }
-            ImGui::TextDisabled("Toggle Menu: [~] or [Insert]");
-        }
-        ImGui::End();
-    }
+    // Unused in zero-DX12 GDI+ overlay mode (kept for overlay.h compatibility).
 }
 
 void Overlay::Shutdown()
 {
     SaveSettings();
-    {
-        std::lock_guard<std::mutex> lock(g_RenderMutex);
-        CleanupD3DResources();
+    g_StopRequested.store(true, std::memory_order_release);
+    if (g_UiThreadId != 0) {
+        PostThreadMessageW(g_UiThreadId, WM_QUIT, 0, 0);
     }
-    MH_Uninitialize();
+    if (g_UiThread.joinable()) {
+        g_UiThread.join();
+    }
+    g_UiThreadId = 0;
 }
 
 } // namespace nightreign
